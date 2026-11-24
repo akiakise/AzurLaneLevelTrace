@@ -20,10 +20,13 @@ from ..core.constants import (
     BONUS_ATTRIBUTE_ORDER,
     BONUS_SHIP_TYPE_ORDER,
     CUSTOM_SHIP_TAGS,
+    FRONT_ROW_SHIP_TYPES,
     LOGGER,
     RARITY_FILTER_ORDER,
     RECOMMEND_SHIP_TYPE_ORDER,
+    RECOMMEND_TAG_TARGETS,
     SHIP_TYPE_ORDER,
+    SUBMARINE_SHIP_TYPES,
 )
 from ..storage.db import init_db
 from ..transfer.csv_io import (
@@ -123,6 +126,8 @@ class TrackerHandler(BaseHTTPRequestHandler):
             "is_idling",
             "is_trained",
             "pending",
+            # 推荐目标的手动录入弹窗按标签取候选（标签位置目标拆分了舰种条件）。
+            "tag",
         ]
         filters: dict[str, Any] = {
             key: query.get(key, [""])[0].strip() for key in keys
@@ -201,6 +206,10 @@ class TrackerHandler(BaseHTTPRequestHandler):
                         # 自定义标签并入舰种筛选项，排在常规舰种之后。
                         "ship_types": [*SHIP_TYPE_ORDER, *CUSTOM_SHIP_TAGS],
                         "custom_ship_tags": CUSTOM_SHIP_TAGS,
+                        # 推荐目标里的标签按前后排拆分，前端据此做手动录入筛选。
+                        "recommend_tag_targets": RECOMMEND_TAG_TARGETS,
+                        "front_row_ship_types": FRONT_ROW_SHIP_TYPES,
+                        "submarine_ship_types": SUBMARINE_SHIP_TYPES,
                         "rarities": RARITY_FILTER_ORDER,
                         "bonus_ship_types": BONUS_SHIP_TYPE_ORDER,
                         "bonus_attributes": BONUS_ATTRIBUTE_ORDER,

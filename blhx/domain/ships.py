@@ -295,6 +295,10 @@ def _build_ship_conditions(
     if filters.get("name"):
         conditions.append("s.name LIKE ?")
         parameters.append(f"%{filters['name']}%")
+    # 推荐按标签位置目标取候选时用独立标签过滤（不参与筛选项的舰种按钮）。
+    tag_filter = normalize_ship_type(str(filters.get("tag") or ""))
+    if tag_filter in CUSTOM_SHIP_TAGS:
+        conditions.append(ship_tag_match_condition(tag_filter, "s"))
     if ship_id_filters:
         conditions.append(
             f"s.id IN ({','.join('?' for _ in ship_id_filters)})"

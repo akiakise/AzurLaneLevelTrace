@@ -10,6 +10,8 @@ from ..core.constants import (
     ARMAMENT_MANUAL_FIELDS,
     CONFIG_PATH,
     LOGGER,
+    RECOMMEND_TAG_TARGETS,
+    expand_recommend_target,
     recommend_target_sort_key,
     normalize_ship_type,
 )
@@ -35,8 +37,43 @@ def normalize_target_limit(value: Any) -> int:
     return max(1, min(value, MAX_TARGET_LIMIT))
 
 
+def expand_legacy_target(target: str) -> list[str]:
+    """把旧配置里的整标签目标（小船/联动）展开成按位置拆分的推荐目标。
+
+    推荐目标已改为「小船前排/小船后排/联动前排/联动后排/联动潜艇」；
+    旧配置的整标签条目原样读入会因不在可选范围内被丢弃，这里统一展开，
+    新目标沿用旧条目的目标数量与手动录入。
+    """
+    return expand_recommend_target(target)
+
+
+def _expand_legacy_config(payload: dict[str, Any]) -> None:
+    """就地展开 next_ship_types / target_limits / manual_targets 里的旧标签键。"""
+    ship_types = payload.get("next_ship_types")
+    if isinstance(ship_types, list):
+        expanded: list[str] = []
+        for item in ship_types:
+            if not isinstance(item, str):
+                continue
+            for value in expand_legacy_target(item.strip()):
+                if value not in expanded:
+                    expanded.append(value)
+        payload["next_ship_types"] = expanded
+    for field in ("target_limits", "manual_targets"):
+        source = payload.get(field)
+        if not isinstance(source, dict):
+            continue
+        expanded_source: dict[str, Any] = {}
+        for key, value in source.items():
+            if not isinstance(key, str):
+                continue
+            for target in expand_legacy_target(key.strip()):
+                expanded_source.setdefault(target, value)
+        payload[field] = expanded_source
+
+
 def _normalize_ship_type_list(value: Any) -> list[str]:
-    """规范化推荐舰种（加成舰种）列表：展开别名、去重，并按展示顺序排列。"""
+    """规范化推荐目标列表：展开别名与旧标签、去重，并按展示顺序排列。"""
     if not isinstance(value, list) or not all(
         isinstance(item, str) for item in value
     ):
@@ -44,9 +81,23 @@ def _normalize_ship_type_list(value: Any) -> list[str]:
     ship_types: list[str] = []
     for item in value:
         ship_type = normalize_ship_type(item)
-        if ship_type and ship_type not in ship_types:
-            ship_types.append(ship_type)
+        for target in expand_legacy_target(ship_type):
+            if target and target not in ship_types:
+                ship_types.append(target)
     return sorted(ship_types, key=recommend_target_sort_key)
+
+
+def _expand_legacy_target_limits(value: Any) -> Any:
+    """target_limits / manual_targets 里的旧标签键展开成按位置拆分的目标键。"""
+    if not isinstance(value, dict):
+        return value
+    expanded: dict[str, Any] = {}
+    for key, item in value.items():
+        if not isinstance(key, str):
+            continue
+        for target in expand_legacy_target(key.strip()):
+            expanded.setdefault(target, item)
+    return expanded
 
 
 def _normalize_ship_ids(value: Any) -> list[int]:
@@ -157,6 +208,8 @@ def read_config() -> dict[str, Any]:
     if not isinstance(payload, dict):
         LOGGER.warning("配置文件格式无效，使用默认配置")
         return empty_config()
+    # 旧配置里的整标签目标（小船/联动）先展开成按位置的推荐目标，再走规范化。
+    _expand_legacy_config(payload)
     ship_types = _normalize_ship_type_list(payload.get("next_ship_types", []))
     target_limits = _normalize_target_limits(
         payload.get("target_limits", {}), ship_types
@@ -236,7 +289,7 @@ def _drop_missing_armament_ids(
 def write_config(config: dict[str, Any]) -> None:
     ship_types = _normalize_ship_type_list(config.get("next_ship_types", []))
     target_limits = _normalize_target_limits(
-        config.get("target_limits", {}), ship_types
+        _expand_legacy_target_limits(config.get("target_limits", {})), ship_types
     )
     armament_target_limits = _normalize_armament_target_limits(
         config.get("armament_target_limits", {})
@@ -246,7 +299,8 @@ def write_config(config: dict[str, Any]) -> None:
         "target_limits": target_limits,
         "manual_targets": _drop_missing_ship_ids(
             _normalize_manual_targets(
-                config.get("manual_targets", {}), target_limits
+                _expand_legacy_target_limits(config.get("manual_targets", {})),
+                target_limits,
             )
         ),
         "armament_target_limits": armament_target_limits,
@@ -364,7 +418,7 @@ def _save_target_limit(key: str, field: str, limit: Any) -> dict[str, Any]:
 def _active_manual_ids(key: str, field: str, ship_ids: list[int]) -> list[int]:
     if not ship_ids:
         return []
-    from ..domain.recommendations import ship_bonus_ship_types
+    from ..domain.recommendations import _match_ship_type
     from ..domain.ships import list_ships
 
     rows = list_ships({"ship_ids": ship_ids})
@@ -373,7 +427,7 @@ def _active_manual_ids(key: str, field: str, ship_ids: list[int]) -> list[int]:
         ship_id
         for ship_id in ship_ids
         if ship_id in by_id
-        and key in ship_bonus_ship_types(by_id[ship_id])
+        and _match_ship_type(by_id[ship_id], key)
         and by_id[ship_id][field] is not True
     ]
 
@@ -408,14 +462,18 @@ def _toggle_manual_target(
     else:
         if isinstance(ship_id, bool) or not isinstance(ship_id, int) or ship_id <= 0:
             raise ValueError("ship_id 必须是正整数")
-        from ..domain.recommendations import ship_bonus_ship_types
+        from ..domain.recommendations import _match_ship_type
         from ..domain.ships import find_ship_brief
 
         ship = find_ship_brief(ship_id)
         if ship is None:
             raise ValueError("舰船不存在")
         full_ship = _ship_with_tech_points(ship_id)
-        if full_ship is None or key not in ship_bonus_ship_types(full_ship):
+        if full_ship is None or not _match_ship_type(full_ship, key):
+            if key in RECOMMEND_TAG_TARGETS:
+                raise ValueError(
+                    f"舰船「{ship['name']}」不属于「{key}」"
+                )
             raise ValueError(f"舰船「{ship['name']}」没有「{key}」加成")
         if ship_id in ship_ids:
             ship_ids.remove(ship_id)

@@ -3,13 +3,19 @@ from __future__ import annotations
 from typing import Any
 
 from ..core.constants import (
-    CUSTOM_SHIP_TAGS,
+    FRONT_ROW_SHIP_TYPES,
+    expand_recommend_target,
+    RECOMMEND_POSITION_REAR,
+    RECOMMEND_POSITION_SUBMARINE,
+    RECOMMEND_TAG_TARGETS,
     RECOMMEND_TARGET_ORDER,
     RECOMMEND_TECH_SHIP_TYPES,
+    SUBMARINE_SHIP_TYPES,
     TECH_PRIORITY_BY_TYPE,
     RARITY_PRIORITY_ORDER,
     normalize_ship_type,
     recommend_target_sort_key,
+    ship_position_condition,
     ship_tag_match_condition,
     ship_tech_priority_score,
     tech_priority_order,
@@ -65,22 +71,24 @@ def tech_priority_rank(ship: dict[str, Any], ship_type: str = "") -> int:
 
 
 def list_tech_ship_type_options() -> list[dict[str, Any]]:
-    """可配置的推荐目标：全部加成舰种 + 自定义标签（`RECOMMEND_TARGET_ORDER`）。
+    """可配置的推荐目标：全部加成舰种 + 拆分后的标签目标（`RECOMMEND_TARGET_ORDER`）。
 
     顺序固定为 `recommend_target_sort_key()`：战列 > 战巡 > 正航 > 轻航 > 航战 >
-    重炮 > 超巡 > 重巡 > 轻巡 > 驱逐 > 其他（按名称）> 标签。
+    重炮 > 超巡 > 重巡 > 轻巡 > 驱逐 > 其他（按名称）> 标签目标。
     每项附带当前待挂机 / 待练级数量，口径与推荐候选一致。
     """
     counts = _pending_counts()
     tag_counts = _pending_tag_counts()
     options: list[dict[str, Any]] = []
     for target in sorted(RECOMMEND_TARGET_ORDER, key=recommend_target_sort_key):
-        is_tag = target in CUSTOM_SHIP_TAGS
+        is_tag = is_ship_tag_target(target)
         bucket = (tag_counts if is_tag else counts).get(target, {})
         options.append(
             {
                 "ship_type": target,
                 "is_tag": is_tag,
+                "tag": RECOMMEND_TAG_TARGETS[target][0] if is_tag else "",
+                "position": RECOMMEND_TAG_TARGETS[target][1] if is_tag else "",
                 "has_priority_table": (not is_tag)
                 and target in tech_priority_tables(),
                 "priority": [] if is_tag else tech_priority_order(target),
@@ -91,23 +99,60 @@ def list_tech_ship_type_options() -> list[dict[str, Any]]:
     return options
 
 
+def tag_position_matches(ship: dict[str, Any], position: str) -> bool:
+    """舰船是否属于某个位置（前排 / 后排 / 潜艇）。
+
+    前排 = `FRONT_ROW_SHIP_TYPES`；潜艇 = `SUBMARINE_SHIP_TYPES`；
+    后排用排除法（既不是前排也不是潜艇），保证将来新增舰种不会被漏掉。
+    """
+    ship_type = normalize_ship_type(ship.get("ship_type") or "")
+    if position == RECOMMEND_POSITION_REAR:
+        return (
+            ship_type not in FRONT_ROW_SHIP_TYPES
+            and ship_type not in SUBMARINE_SHIP_TYPES
+        )
+    return ship_type in ship_position_types(position)
+
+
+def ship_position_types(position: str) -> list[str]:
+    """位置包含的舰种；后排返回空列表（表示用排除法判断，见 tag_position_matches）。"""
+    if position == RECOMMEND_POSITION_REAR:
+        return []
+    if position == RECOMMEND_POSITION_SUBMARINE:
+        return list(SUBMARINE_SHIP_TYPES)
+    return list(FRONT_ROW_SHIP_TYPES)
+
+
+def _tag_target_parts(target: str) -> tuple[str, str] | None:
+    """拆分后的标签目标 -> (标签, 位置)；不是标签目标返回 None。"""
+    return RECOMMEND_TAG_TARGETS.get(target)
+
+
+def is_ship_tag_target(target: str) -> bool:
+    """是否为拆分后的标签推荐目标（如「小船前排」）。"""
+    return target in RECOMMEND_TAG_TARGETS
+
+
 def _pending_tag_counts() -> dict[str, dict[str, int]]:
-    """按自定义标签统计待挂机 / 待练级数量（标签船通常没有科技点）。"""
+    """按标签位置目标统计待挂机 / 待练级数量（标签船通常没有科技点）。"""
     counts: dict[str, dict[str, int]] = {}
     with get_connection() as connection:
-        for tag in CUSTOM_SHIP_TAGS:
-            condition = ship_tag_match_condition(tag, "s")
+        for target, (tag, position) in RECOMMEND_TAG_TARGETS.items():
+            conditions = [ship_tag_match_condition(tag, "s")]
+            position_condition = ship_position_condition(position, "s")
+            if position_condition:
+                conditions.append(position_condition)
             row = connection.execute(
                 f"""
                 SELECT SUM(CASE WHEN COALESCE(s.is_idling, 0) = 0 THEN 1 ELSE 0 END)
                            AS idle_count,
                        SUM(CASE WHEN s.is_idling = 1 THEN 1 ELSE 0 END) AS train_count
                 FROM ships s
-                WHERE {condition}
+                WHERE {' AND '.join(conditions)}
                   AND COALESCE(s.is_trained, 0) = 0
                 """
             ).fetchone()
-            counts[tag] = {
+            counts[target] = {
                 "idle_count": int(row["idle_count"] or 0) if row else 0,
                 "train_count": int(row["train_count"] or 0) if row else 0,
             }
@@ -172,7 +217,7 @@ def known_ship_types() -> set[str]:
 
 
 def validate_ship_types(ship_types: list[str]) -> list[str]:
-    """配置校验 + 规范化：加成舰种或自定义标签均可，去重并按展示顺序排列。"""
+    """配置校验 + 规范化：加成舰种或拆分后的标签目标均可，去重并按展示顺序排列。"""
     normalized = _normalize_ship_types(ship_types)
     if not normalized:
         return normalized
@@ -188,41 +233,49 @@ def _normalize_ship_types(ship_types: list[str] | None) -> list[str]:
     if not isinstance(ship_types, list) or not all(
         isinstance(value, str) for value in ship_types
     ):
-        raise ValueError("next_ship_types 必须是加成舰种或自定义标签列表")
+        raise ValueError("next_ship_types 必须是加成舰种或标签位置目标列表")
     normalized: list[str] = []
     for value in ship_types:
         ship_type = normalize_ship_type(value)
-        if ship_type and ship_type not in normalized:
-            normalized.append(ship_type)
+        # 旧调用方可能仍传整标签目标（小船/联动），按位置展开后再校验。
+        for target in expand_recommend_target(ship_type):
+            if target and target not in normalized:
+                normalized.append(target)
     return normalized
 
 
 def is_ship_tag(target: str) -> bool:
-    return target in CUSTOM_SHIP_TAGS
+    """是否为标签推荐目标（拆分后的「小船前排」也算）。"""
+    return target in RECOMMEND_TAG_TARGETS
 
 
 def _candidate_filters(mode: str, target: str) -> dict[str, Any]:
     """推荐候选的筛选条件。
 
-    加成舰种候选要求“需要练级 = 是”；自定义标签（小船/联动）与是否需要练级
-    正交——标签船普遍没有科技点（`needs_training = 0`），一旦带上该条件
-    结果恒为空，因此标签候选不附加它。
+    加成舰种候选要求“需要练级 = 是”；标签位置目标（小船前排/联动后排等）
+    与是否需要练级正交——标签船普遍没有科技点（`needs_training = 0`），
+    一旦带上该条件结果恒为空，因此标签候选不附加它。
     """
     filters: dict[str, Any] = {
         "is_idling": "否" if mode == "idle" else "是",
         "is_trained": "否" if mode == "train" else "",
     }
     if is_ship_tag(target):
-        filters["ship_types"] = [target]
+        filters["tag"] = _tag_target_parts(target)[0]
+        filters["needs_training"] = ""
     else:
         filters["needs_training"] = "是"
     return filters
 
 
 def _match_ship_type(ship: dict[str, Any], ship_type: str) -> bool:
-    """舰船是否属于某个推荐目标（加成舰种或自定义标签）。"""
-    if is_ship_tag(ship_type):
-        return ship_type in (ship.get("tags") or [])
+    """舰船是否属于某个推荐目标（加成舰种或拆分后的标签目标）。"""
+    parts = _tag_target_parts(ship_type)
+    if parts:
+        tag, position = parts
+        return tag in (ship.get("tags") or []) and tag_position_matches(
+            ship, position
+        )
     return ship_type in ship_bonus_attributes(ship)
 
 
@@ -339,7 +392,7 @@ def next_ships_by_type(
     manual_targets: dict[str, dict[str, list[int]]] | None = None,
     target_limits: dict[str, dict[str, int]] | None = None,
 ) -> list[dict[str, Any]]:
-    """按推荐目标（加成舰种 / 自定义标签）逐行给出挂机 / 练级推荐。"""
+    """按推荐目标（加成舰种 / 拆分后的标签目标）逐行给出挂机 / 练级推荐。"""
     if mode not in {"both", "idle", "train"}:
         raise ValueError("mode 必须是 both、idle 或 train")
     types = _normalize_ship_types(ship_types)
@@ -356,6 +409,8 @@ def next_ships_by_type(
         row: dict[str, Any] = {
             "ship_type": ship_type,
             "is_tag": is_tag,
+            "tag": _tag_target_parts(ship_type)[0] if is_tag else "",
+            "position": _tag_target_parts(ship_type)[1] if is_tag else "",
             "has_priority_table": (not is_tag)
             and ship_type in tech_priority_tables(),
             "idle_count": type_counts.get("idle_count", 0),

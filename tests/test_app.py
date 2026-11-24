@@ -1,3 +1,4 @@
+import json
 import unittest
 from unittest.mock import patch
 from pathlib import Path
@@ -33,6 +34,8 @@ from blhx.core.constants import (
     CUSTOM_SHIP_TAGS,
     RARITY_FILTER_ORDER,
     RECOMMEND_SHIP_TYPE_ORDER,
+    RECOMMEND_TAG_TARGET_ORDER,
+    RECOMMEND_TARGET_ORDER,
     SHIP_TYPE_ORDER,
     WIKI_BASE_URL,
     ship_tag_condition,
@@ -2065,6 +2068,11 @@ class AppTests(unittest.TestCase):
         # 默认仅展示需要练级的舰船，已练级不预设筛选；重置筛选后保持一致。
         self.assertIn("needs_training: '是',", html)
         self.assertIn("filterState.needs_training = '是';", html)
+        # 推荐目标里的标签按前后排拆分，前端手动录入按标签 + 位置舰种过滤。
+        self.assertIn("filterOptions.recommendTagTargets", html)
+        self.assertIn("function shipMatchesTarget(ship, target) {", html)
+        self.assertIn("filterOptions.frontRowShipTypes.includes(shipType)", html)
+        self.assertIn("filterOptions.submarineShipTypes.includes(shipType)", html)
         # 选中小船/联动这类自定义标签时，“需要练级”自动回到“全部”。
         self.assertIn("filterOptions.customShipTags.includes(chip.dataset.value)", html)
         self.assertIn("filterState.needs_training = '';", html)
@@ -2549,30 +2557,241 @@ class AppTests(unittest.TestCase):
             self.assertEqual(len(rows[0]["idle_items"]), rows[0]["idle_count"])
 
     def test_tag_recommendation_options_include_tags_last(self):
-        """推荐目标 = 15 个加成舰种 + 2 个自定义标签，标签排在全部舰种之后。"""
+        """推荐目标 = 15 个加成舰种 + 5 个标签位置目标，标签目标排在全部舰种之后。"""
         with isolated_app_data():
             # 固定展示顺序：战列 > 战巡 > 正航 > 轻航 > 航战 > 重炮 > 超巡 > 重巡 >
-            # 轻巡 > 驱逐 > 其他（按名称）> 标签。
+            # 轻巡 > 驱逐 > 其他（按名称）> 标签位置目标。
             self.assertEqual(
                 [item["ship_type"] for item in available_next_ship_types()],
                 [
                     *RECOMMEND_SHIP_TYPE_DISPLAY_ORDER,
                     # 未列入固定顺序的加成舰种归入“其他”，按名称拼音排序。
                     "风帆", "潜母", "潜艇", "维修", "运输",
-                    *CUSTOM_SHIP_TAGS,
+                    *RECOMMEND_TAG_TARGET_ORDER,
                 ],
+            )
+            self.assertEqual(
+                RECOMMEND_TAG_TARGET_ORDER,
+                ["小船前排", "小船后排", "联动前排", "联动后排", "联动潜艇"],
             )
             options = {item["ship_type"]: item for item in available_next_ship_types()}
             self.assertFalse(options["驱逐"]["is_tag"])
-            self.assertTrue(options["小船"]["is_tag"])
-            self.assertTrue(options["联动"]["is_tag"])
-            # 标签没有属性优先级表。
-            self.assertFalse(options["小船"]["has_priority_table"])
-            self.assertEqual(options["小船"]["priority"], [])
-            # 标签可以与舰种一起配置，落盘同样按固定展示顺序。
+            for target in RECOMMEND_TAG_TARGET_ORDER:
+                self.assertTrue(options[target]["is_tag"])
+                # 标签目标没有属性优先级表。
+                self.assertFalse(options[target]["has_priority_table"])
+                self.assertEqual(options[target]["priority"], [])
+            self.assertEqual(options["小船前排"]["tag"], "小船")
+            self.assertEqual(options["小船前排"]["position"], "前排")
+            self.assertEqual(options["联动潜艇"]["tag"], "联动")
+            self.assertEqual(options["联动潜艇"]["position"], "潜艇")
+            # 标签目标可以和舰种一起配置，落盘按固定展示顺序。
             self.assertEqual(
-                save_next_ship_types(["联动", "驱逐", "小船"]),
-                ["驱逐", "小船", "联动"],
+                save_next_ship_types(["联动后排", "驱逐", "小船前排"]),
+                ["驱逐", "小船前排", "联动后排"],
+            )
+            # 旧配置里的整标签目标按位置展开，不再作为推荐目标存在。
+            self.assertEqual(
+                save_next_ship_types(["联动", "小船"]),
+                [*RECOMMEND_TAG_TARGET_ORDER],
+            )
+
+    def test_tag_recommendation_splits_tag_by_position(self):
+        """标签推荐按前后排拆分：小船前排/小船后排、联动前排/联动后排/联动潜艇。"""
+        with isolated_app_data():
+            with get_connection() as connection:
+                insert_ship(
+                    connection,
+                    "小贝法",
+                    "2024-01-01",
+                    {"ship_type": "轻巡", "rarity": "精锐", "tech_points": []},
+                )
+                insert_ship(
+                    connection,
+                    "小光辉",
+                    "2024-01-02",
+                    {"ship_type": "航母", "rarity": "精锐", "tech_points": []},
+                )
+                insert_ship(
+                    connection,
+                    "环",
+                    "2024-01-03",
+                    {"ship_type": "重巡", "rarity": "超稀有", "tech_points": []},
+                )
+                insert_ship(
+                    connection,
+                    "小赤城",
+                    "2024-01-04",
+                    {"ship_type": "航母", "rarity": "精锐", "tech_points": []},
+                )
+                insert_ship(
+                    connection,
+                    "焰",
+                    "2024-01-05",
+                    {"ship_type": "潜艇", "rarity": "超稀有", "tech_points": []},
+                )
+            with get_connection() as connection:
+                refresh_ship_tags(
+                    connection,
+                    category_tags={COLLAB_SHIP_TAG: {"环", "小赤城", "焰"}},
+                )
+
+            def names(target: str) -> list[str]:
+                rows = {
+                    row["ship_type"]: row
+                    for row in next_ships_by_type(
+                        "both",
+                        [target],
+                        target_limits={target: {"is_idling": 10, "is_trained": 10}},
+                    )
+                }
+                # 没有候选的行会被隐藏，这里直接返回空列表。
+                if target not in rows:
+                    return []
+                return [item["ship"]["name"] for item in rows[target]["idle_items"]]
+
+            # 小赤城名称以“小”开头且无科技点，同时命中“小船”和“联动”两个标签。
+            self.assertEqual(
+                list_ships({"name": "小赤城"})[0]["tags"], ["小船", "联动"]
+            )
+
+            # 小船：轻巡在前排，两艘航母在后排。
+            self.assertEqual(names("小船前排"), ["小贝法"])
+            self.assertEqual(names("小船后排"), ["小光辉", "小赤城"])
+            # 联动：重巡在前排，航母在后排，潜艇单独一行。
+            self.assertEqual(names("联动前排"), ["环"])
+            self.assertEqual(names("联动后排"), ["小赤城"])
+            self.assertEqual(names("联动潜艇"), ["焰"])
+
+            # 计数只统计对应位置，不会把整标签数量摊到每一行。
+            options = {item["ship_type"]: item for item in available_next_ship_types()}
+            self.assertEqual(options["小船前排"]["idle_count"], 1)
+            self.assertEqual(options["小船后排"]["idle_count"], 2)
+            self.assertEqual(options["联动前排"]["idle_count"], 1)
+            self.assertEqual(options["联动后排"]["idle_count"], 1)
+            self.assertEqual(options["联动潜艇"]["idle_count"], 1)
+
+    def test_rear_row_uses_exclusion_so_new_ship_types_are_not_dropped(self):
+        """后排用排除法判定，未来新增的舰种不会被漏掉；潜艇不进前排/后排。"""
+        with isolated_app_data():
+            with get_connection() as connection:
+                for name, ship_type in (
+                    ("驱逐一", "驱逐"),
+                    ("战列一", "战列"),
+                    ("风帆一", "风帆"),
+                    ("潜艇一", "潜艇"),
+                    ("潜母一", "潜母"),
+                ):
+                    insert_ship(
+                        connection,
+                        name,
+                        "2024-01-01",
+                        {"ship_type": ship_type, "rarity": "精锐", "tech_points": []},
+                    )
+            with get_connection() as connection:
+                connection.execute("UPDATE ships SET tags = '联动'")
+            rows = {row["ship_type"]: row for row in next_ships_by_type(
+                "idle",
+                ["联动前排", "联动后排", "联动潜艇"],
+                target_limits={
+                    target: {"is_idling": 10, "is_trained": 10}
+                    for target in ("联动前排", "联动后排", "联动潜艇")
+                },
+            )}
+            self.assertEqual(
+                [item["ship"]["name"] for item in rows["联动前排"]["idle_items"]],
+                ["驱逐一"],
+            )
+            self.assertEqual(
+                [item["ship"]["name"] for item in rows["联动后排"]["idle_items"]],
+                ["战列一", "风帆一"],
+            )
+            self.assertEqual(
+                [item["ship"]["name"] for item in rows["联动潜艇"]["idle_items"]],
+                ["潜母一", "潜艇一"],
+            )
+
+    def test_legacy_tag_config_are_expanded_to_position_targets(self):
+        """旧配置里的整标签目标按位置展开，目标数量与手动录入一并带过去。"""
+        with isolated_app_data():
+            with get_connection() as connection:
+                small = insert_ship(
+                    connection,
+                    "小贝法",
+                    "2024-01-01",
+                    {"ship_type": "轻巡", "rarity": "精锐", "tech_points": []},
+                )
+            with get_connection() as connection:
+                refresh_ship_tags(connection)
+            config_module.CONFIG_PATH.write_text(
+                json.dumps(
+                    {
+                        "next_ship_types": ["驱逐", "小船", "联动"],
+                        "target_limits": {
+                            "驱逐": {"is_idling": 1, "is_trained": 1},
+                            "小船": {"is_idling": 3, "is_trained": 2},
+                            "联动": {"is_idling": 4, "is_trained": 4},
+                        },
+                        "manual_targets": {"小船": {"is_idling": [small["id"]]}},
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            config = read_config()
+            self.assertEqual(
+                config["next_ship_types"],
+                ["驱逐", *RECOMMEND_TAG_TARGET_ORDER],
+            )
+            # 旧整标签的目标数量展开到每个位置目标上。
+            for target in ("小船前排", "小船后排"):
+                self.assertEqual(
+                    config["target_limits"][target],
+                    {"is_idling": 3, "is_trained": 2},
+                )
+            for target in ("联动前排", "联动后排", "联动潜艇"):
+                self.assertEqual(
+                    config["target_limits"][target],
+                    {"is_idling": 4, "is_trained": 4},
+                )
+            self.assertEqual(
+                config["manual_targets"]["小船前排"],
+                {"is_idling": [small["id"]]},
+            )
+            self.assertEqual(
+                config["manual_targets"]["小船后排"],
+                {"is_idling": [small["id"]]},
+            )
+
+    def test_manual_target_rejects_ship_outside_tag_position(self):
+        """手动录入标签位置目标时，位置不符的舰船要被拒绝。"""
+        with isolated_app_data():
+            with get_connection() as connection:
+                front = insert_ship(
+                    connection,
+                    "小贝法",
+                    "2024-01-01",
+                    {"ship_type": "轻巡", "rarity": "精锐", "tech_points": []},
+                )
+                rear = insert_ship(
+                    connection,
+                    "小光辉",
+                    "2024-01-02",
+                    {"ship_type": "航母", "rarity": "精锐", "tech_points": []},
+                )
+            with get_connection() as connection:
+                refresh_ship_tags(connection)
+            save_next_ship_types(["小船前排", "小船后排"])
+            config = toggle_manual_target("小船前排", "is_idling", front["id"])
+            self.assertEqual(
+                config["manual_targets"]["小船前排"]["is_idling"], [front["id"]]
+            )
+            with self.assertRaises(ValueError) as raised:
+                toggle_manual_target("小船前排", "is_idling", rear["id"])
+            self.assertIn("不属于", str(raised.exception))
+            config = toggle_manual_target("小船后排", "is_idling", rear["id"])
+            self.assertEqual(
+                config["manual_targets"]["小船后排"]["is_idling"], [rear["id"]]
             )
 
     def test_tag_recommendation_matches_tagged_ships_without_bonus(self):
@@ -2597,9 +2816,11 @@ class AppTests(unittest.TestCase):
             self.assertFalse(
                 list_ships({"name": "小企业"})[0]["needs_training"]
             )
-            rows = next_ships_by_type("both", ["小船"])
-            self.assertEqual([row["ship_type"] for row in rows], ["小船"])
+            rows = next_ships_by_type("both", ["小船后排"])
+            self.assertEqual([row["ship_type"] for row in rows], ["小船后排"])
             self.assertTrue(rows[0]["is_tag"])
+            self.assertEqual(rows[0]["tag"], "小船")
+            self.assertEqual(rows[0]["position"], "后排")
             self.assertEqual(
                 [item["ship"]["name"] for item in rows[0]["idle_items"]],
                 ["小企业"],
@@ -2638,8 +2859,8 @@ class AppTests(unittest.TestCase):
                 refresh_ship_tags(connection)
             rows = next_ships_by_type(
                 "idle",
-                ["小船"],
-                target_limits={"小船": {"is_idling": 3, "is_trained": 1}},
+                ["小船后排"],
+                target_limits={"小船后排": {"is_idling": 3, "is_trained": 1}},
             )
             # 稀有度优先级：超稀有低于精锐，因此「小甲」在前；同名次再按日期。
             self.assertEqual(
@@ -2667,7 +2888,7 @@ class AppTests(unittest.TestCase):
                 refresh_ship_tags(connection)
             # 有科技点的船不算“小船”（小船的规则要求无科技点）。
             self.assertEqual(list_ships({"ship_types": ["小船"]}), [])
-            rows = next_ships_by_type("both", ["驱逐", "小船"])
+            rows = next_ships_by_type("both", ["驱逐", "小船后排"])
             self.assertEqual([row["ship_type"] for row in rows], ["驱逐"])
             self.assertFalse(rows[0]["is_tag"])
 

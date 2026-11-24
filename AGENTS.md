@@ -4,7 +4,7 @@
 
 ## 配置与数据库位置
 
-- **正式配置**：`DATA_DIR/config.json`，默认 `/Users/liuqi/Workspace/akise/AzurLaneLevelTrace/data/config.json`，保存 `next_ship_types`（推荐目标列表：**加成舰种 + 自定义标签**，取值见 `RECOMMEND_TARGET_ORDER`）、`target_limits`（每舰种挂机/练级目标数量上限，1–10，键为加成舰种）、`manual_targets`（手动录入舰娘 ID 列表，不超过对应上限，键为加成舰种）、`armament_target_limits`（联动/常规兵装打造与强化目标数量上限，1–10）和 `armament_manual_targets`（手动录入兵装 ID 列表）。调整任一配置字段时必须带全其余字段一并 `write_config`，否则会被规范化丢弃。
+- **正式配置**：`DATA_DIR/config.json`，默认 `/Users/liuqi/Workspace/akise/AzurLaneLevelTrace/data/config.json`，保存 `next_ship_types`（推荐目标列表：**加成舰种 + 标签位置目标**，取值见 `RECOMMEND_TARGET_ORDER`）、`target_limits`（每舰种挂机/练级目标数量上限，1–10，键为加成舰种）、`manual_targets`（手动录入舰娘 ID 列表，不超过对应上限，键为加成舰种）、`armament_target_limits`（联动/常规兵装打造与强化目标数量上限，1–10）和 `armament_manual_targets`（手动录入兵装 ID 列表）。调整任一配置字段时必须带全其余字段一并 `write_config`，否则会被规范化丢弃。
 - **正式数据库**：`DATA_DIR/blhx-training.sqlite3`，默认 `/Users/liuqi/Workspace/akise/AzurLaneLevelTrace/data/blhx-training.sqlite3`，包含 `ships`、`tech_points`、`armaments`、`operation_logs`。
 - **路径来源**：`blhx/core/constants.py` 中 `DATA_DIR`、`DATABASE_PATH`、`CONFIG_PATH`；`DATA_DIR` 可由环境变量覆盖，`DATABASE_PATH` 与 `CONFIG_PATH` 均由 `DATA_DIR` 派生，不单独读环境变量。
 - **测试配置与测试数据库**：一律使用进程内临时目录，禁止指向正式 `data/`。测试必须通过 `tests/support.py` 的 `isolated_app_data()` 上下文管理器，它会在临时目录内重建 `blhx-training.sqlite3` 和 `config.json`，并在退出时恢复 `blhx.storage.db.DATA_DIR`、`blhx.storage.db.DATABASE_PATH`、`blhx.storage.config.CONFIG_PATH`。
@@ -43,10 +43,12 @@
 - 舰种、稀有度、加成舰种、加成属性的筛选项及顺序集中在 `blhx/core/constants.py`，由 `GET /api/filter-options` 下发，页面不自行排序或硬编码选项。
 - “加成舰种”和“加成属性”来自 `tech_points.bonus_ship_type` / `tech_points.bonus_attribute`；`tech_points.attribute` 仅保留原始展示文本。
 - 推荐目标以**加成舰种**（`tech_points.bonus_ship_type`，如 正航/轻航/驱逐）为单位配置与推荐，不是舰船自身 `ships.ship_type`（航母）。
-- 自定义标签（`小船`、`联动`）同样可作为推荐目标，排在全部加成舰种之后；全集见 `RECOMMEND_TARGET_ORDER`，统一用 `recommend_target_sort_key()` 排序。
+- 自定义标签（`小船`、`联动`）在推荐里按前后排拆成位置目标：`小船前排`、`小船后排`、`联动前排`、`联动后排`、`联动潜艇`（`RECOMMEND_TAG_TARGETS`），排在全部加成舰种之后；全集见 `RECOMMEND_TARGET_ORDER`，统一用 `recommend_target_sort_key()` 排序。舰种筛选项仍保留整体标签（`小船`、`联动`），不拆分。
+- 位置判定集中在 `tag_position_matches()` / `ship_position_condition()`：前排 = `FRONT_ROW_SHIP_TYPES`（驱逐/轻巡/重巡/超巡），潜艇 = `SUBMARINE_SHIP_TYPES`（潜艇/潜母），后排用排除法（既不是前排也不是潜艇），新增舰种不会被漏掉。
+- 旧配置里的整标签目标由 `expand_recommend_target()` 按位置展开，目标数量与手动录入一并带到新目标，不要丢弃旧配置。
 - 推荐配置芯片与推荐表格行共用同一固定顺序，由 `recommend_target_sort_key()` 决定：战列 > 战巡 > 正航 > 轻航 > 航战 > 重炮 > 超巡 > 重巡 > 轻巡 > 驱逐 > 其他（按名称拼音）> 标签。顺序表为 `RECOMMEND_SHIP_TYPE_DISPLAY_ORDER`，与筛选项 `BONUS_SHIP_TYPE_ORDER` 刻意分开，不要合并。
 - 行内候选按 `ship_tech_priority_score()`（该舰在该加成舰种下命中的最优属性在优先级表中的序号）、稀有度、名称排序。
-- 标签行不附加“需要练级 = 是”（标签船普遍无科技点，否则结果恒为空），按 `ships.tags` 匹配，行内按稀有度 > 实装日期 > 名称排序；返回行的 `is_tag` 标记该行是标签行。
+- 标签位置行不附加“需要练级 = 是”（标签船普遍无科技点，否则结果恒为空），按 `ships.tags` + 位置舰种匹配，行内按稀有度 > 实装日期 > 名称排序；返回行的 `is_tag` 标记标签行，`tag` / `position` 给出所属标签与位置。
 - 没有独立优先级表的加成舰种（战巡/超巡/重炮/潜母/维修/运输/风帆/航战）走 `DEFAULT_TECH_PRIORITY`，仍可被配置与推荐。`bonus_ship_type` 为多值（如 `重巡/重炮/超巡`）时按 `/` 拆分，同一艘船可以同时出现在多行。
 - 推荐舰种点选即保存、取消即删除，页面用右下角 toast 提示，不再有“确认推荐”按钮。
 - 挂机与练级都没有目标项的舰种行必须在推荐结果中隐藏，由 `next_ships_by_type()` 负责过滤并排序。

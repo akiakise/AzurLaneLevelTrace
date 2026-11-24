@@ -121,6 +121,79 @@ def split_ship_tags(value: str) -> list[str]:
     return ordered
 
 
+# 推荐时标签按前后排拆分：筛选仍用整体标签（小船/联动），推荐目标用拆分后的位置目标。
+# 前排 = 先锋舰队，其余舰种归入后排 = 主力舰队。
+FRONT_ROW_SHIP_TYPES = ["驱逐", "轻巡", "重巡", "超巡"]
+# 潜艇编队既不是前排也不是后排；联动单独拆出“联动潜艇”一行。
+SUBMARINE_SHIP_TYPES = ["潜艇", "潜母"]
+RECOMMEND_POSITION_FRONT = "前排"
+RECOMMEND_POSITION_REAR = "后排"
+RECOMMEND_POSITION_SUBMARINE = "潜艇"
+# 每个标签拆成哪些位置目标，顺序即芯片与推荐行的展示顺序。
+# 小船不拆潜艇：它的规则是“无科技点且名称以小开头”，实装舰船里没有潜艇，
+# 因此“小船后排”按“非前排”归类，将来真出现小船潜艇也不会漏。
+RECOMMEND_TAG_POSITIONS: dict[str, list[str]] = {
+    SMALL_SHIP_TAG: [RECOMMEND_POSITION_FRONT, RECOMMEND_POSITION_REAR],
+    COLLAB_SHIP_TAG: [
+        RECOMMEND_POSITION_FRONT,
+        RECOMMEND_POSITION_REAR,
+        RECOMMEND_POSITION_SUBMARINE,
+    ],
+}
+# {推荐目标: (标签, 位置)}，如 "小船前排" -> ("小船", "前排")。
+RECOMMEND_TAG_TARGETS: dict[str, tuple[str, str]] = {
+    f"{tag}{position}": (tag, position)
+    for tag, positions in RECOMMEND_TAG_POSITIONS.items()
+    for position in positions
+}
+# 标签派生推荐目标的固定展示顺序。
+RECOMMEND_TAG_TARGET_ORDER = list(RECOMMEND_TAG_TARGETS)
+# 旧配置兼容：整标签目标（小船/联动）按位置拆分后的目标列表。
+RECOMMEND_LEGACY_TAG_DERIVED: dict[str, list[str]] = {
+    tag: [f"{tag}{position}" for position in positions]
+    for tag, positions in RECOMMEND_TAG_POSITIONS.items()
+}
+
+
+def expand_recommend_target(value: str) -> list[str]:
+    """把推荐目标展开成规范化后的目标列表。
+
+    旧配置里的整标签目标（`小船`/`联动`）会展开成按位置拆分的目标，
+    因此旧配置读入与旧调用方传参都能继续工作。
+    """
+    return RECOMMEND_LEGACY_TAG_DERIVED.get(value, [value])
+
+
+def tag_position_ship_types(position: str) -> list[str] | None:
+    """某标签位置包含的舰种；`后排` 用排除法，返回 None 表示“不在前排也不在潜艇”。
+
+    返回 None 时调用方按 `NOT IN FRONT_ROW_SHIP_TYPES ∪ SUBMARINE_SHIP_TYPES` 处理，
+    这样将来新增舰种不会被漏掉。
+    """
+    if position == RECOMMEND_POSITION_FRONT:
+        return list(FRONT_ROW_SHIP_TYPES)
+    if position == RECOMMEND_POSITION_SUBMARINE:
+        return list(SUBMARINE_SHIP_TYPES)
+    return None
+
+
+def ship_position_condition(position: str, alias: str = "s") -> str | None:
+    """按 `ships.ship_type` 生成某位置（前排/后排/潜艇）的 SQL 片段。
+
+    后排为排除法：既不是前排舰种也不是潜艇/潜母。
+    """
+    prefix = f"{alias}." if alias else ""
+    ship_types = tag_position_ship_types(position)
+    if ship_types is not None:
+        placeholders = ",".join(f"'{value}'" for value in ship_types)
+        return f"{prefix}ship_type IN ({placeholders})"
+    if position == RECOMMEND_POSITION_REAR:
+        excluded = [*FRONT_ROW_SHIP_TYPES, *SUBMARINE_SHIP_TYPES]
+        placeholders = ",".join(f"'{value}'" for value in excluded)
+        return f"{prefix}ship_type NOT IN ({placeholders})"
+    return None
+
+
 RARITY_FILTER_ORDER = [
     "普通",
     "稀有",
@@ -205,10 +278,10 @@ DEFAULT_TECH_PRIORITY = [
 
 # 推荐目标以**加成舰种**为单位（`tech_points.bonus_ship_type`，如 正航/轻航/驱逐），
 # 不是舰船自身的 `ships.ship_type`（航母）。
-# 自定义标签（小船/联动）同样可以作为推荐目标，固定排在全部舰种之后。
+# 自定义标签（小船/联动）再按前后排拆分后同样可以作为推荐目标，固定排在全部舰种之后。
 RECOMMEND_TECH_SHIP_TYPES = list(BONUS_SHIP_TYPE_ORDER)
-# 可配置的推荐目标全集：加成舰种 + 自定义标签。
-RECOMMEND_TARGET_ORDER = [*RECOMMEND_TECH_SHIP_TYPES, *CUSTOM_SHIP_TAGS]
+# 可配置的推荐目标全集：加成舰种 + 拆分后的标签目标（小船前排/后排、联动前排/后排/潜艇）。
+RECOMMEND_TARGET_ORDER = [*RECOMMEND_TECH_SHIP_TYPES, *RECOMMEND_TAG_TARGET_ORDER]
 
 # 推荐配置芯片与推荐表格的固定展示顺序（与筛选项 `BONUS_SHIP_TYPE_ORDER` 刻意分开：
 # 那套是筛选按钮顺序，这套只服务于推荐）。
@@ -234,16 +307,17 @@ _RECOMMEND_TAG_RANK = _RECOMMEND_OTHER_RANK + 1
 
 
 def recommend_target_sort_key(value: str) -> tuple[int, str, str]:
-    """推荐目标（加成舰种 / 自定义标签）的展示顺序。
+    """推荐目标（加成舰种 / 拆分后的标签目标）的展示顺序。
 
     固定顺序：`RECOMMEND_SHIP_TYPE_DISPLAY_ORDER`（战列 > 战巡 > 正航 > 轻航 >
-    航战 > 重炮 > 超巡 > 重巡 > 轻巡 > 驱逐）→ 其他舰种（按名称拼音）→ 标签。
-    自定义标签之间按 `CUSTOM_SHIP_TAGS` 的声明顺序。配置芯片与推荐表格共用本函数。
+    航战 > 重炮 > 超巡 > 重巡 > 轻巡 > 驱逐）→ 其他舰种（按名称拼音）→ 标签目标。
+    标签目标之间按 `RECOMMEND_TAG_TARGET_ORDER`（小船前排 > 小船后排 >
+    联动前排 > 联动后排 > 联动潜艇）。配置芯片与推荐表格共用本函数。
     """
-    if value in CUSTOM_SHIP_TAGS:
+    if value in RECOMMEND_TAG_TARGETS:
         return (
             _RECOMMEND_TAG_RANK,
-            CUSTOM_SHIP_TAGS.index(value),
+            RECOMMEND_TAG_TARGET_ORDER.index(value),
             SHIP_TYPE_PINYIN.get(value, value),
         )
     if value in RECOMMEND_DISPLAY_RANK:

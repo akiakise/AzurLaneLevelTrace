@@ -379,7 +379,10 @@
       bonusShipTypes: [],
       bonusAttributes: [],
       recommendShipTypes: [],
-      customShipTags: []
+      customShipTags: [],
+      recommendTagTargets: {},
+      frontRowShipTypes: [],
+      submarineShipTypes: []
     };
     let nextOptions = [];
     let nextTargetOrder = [];
@@ -659,8 +662,10 @@
       }
       target.innerHTML = nextOptions.map(option => {
         const selected = nextShipTypes.includes(option.ship_type);
-        // 自定义标签（小船/联动）排在全部加成舰种之后，用徽标区分。
-        const tagBadge = option.is_tag ? '<span class="next-ship-manual">标签</span>' : '';
+        // 标签位置目标（小船前排等）排在全部加成舰种之后，用徽标标注所属标签。
+        const tagBadge = option.is_tag && option.tag
+          ? `<span class="next-ship-manual">${escapeHtml(option.tag)}</span>`
+          : '';
         return `
           <button type="button"
             class="chip ${selected ? 'selected' : ''}"
@@ -741,9 +746,13 @@
     }
 
     function shipTypeLabel(row) {
-      // 标签行标出“标签”，与加成舰种行区分开。
+      // 标签行标出所属标签与位置，如“小船前排”后追加“小船 · 前排”，与舰种行区分开。
       const label = escapeHtml(row.ship_type);
-      return row.is_tag ? `${label}<span class="next-ship-manual">标签</span>` : label;
+      if (!row.is_tag) return label;
+      const detail = [row.tag, row.position].filter(Boolean).map(escapeHtml).join(' · ');
+      return detail
+        ? `${label}<span class="next-ship-manual">${detail}</span>`
+        : `${label}<span class="next-ship-manual">标签</span>`;
     }
 
     function rowPendingBadges(row) {
@@ -1222,7 +1231,13 @@
     async function loadPickerShips() {
       const list = document.getElementById('shipPickerList');
       const params = new URLSearchParams();
-      if (pickerState.shipType) {
+      const tagTarget = pickerState.shipType
+        ? filterOptions.recommendTagTargets[pickerState.shipType]
+        : null;
+      if (tagTarget) {
+        // 标签位置目标（小船前排等）按标签筛选，再在前端按位置舰种过滤。
+        params.append('tag', tagTarget[0]);
+      } else if (pickerState.shipType) {
         params.append('bonus_ship_type', pickerState.shipType);
       }
       if (pickerState.keyword) {
@@ -1230,8 +1245,9 @@
       }
       try {
         const result = await requestJson('/api/ships?' + params.toString());
-        // 只保留真正提供该加成舰种的舰船（bonus_ship_type 可能是 重巡/重炮/超巡 这类多值）。
-        const matched = result.ships.filter(ship => shipHasBonusShipType(ship, pickerState.shipType));
+        // 只保留真正属于该推荐目标的舰船（标签目标按标签 + 位置舰种过滤，
+        // 加成舰种按 tech_points.bonus_ship_type 过滤，后者可能是 重巡/重炮/超巡 这类多值）。
+        const matched = result.ships.filter(ship => shipMatchesTarget(ship, pickerState.shipType));
         if (!matched.length) {
           list.innerHTML = '<div class="picker-empty">没有匹配的舰娘</div>';
           return;
@@ -1265,6 +1281,24 @@
       return ship.tech_points.some(item =>
         (item.bonus_ship_type || '').split('/').map(v => v.trim()).includes(shipType)
       );
+    }
+
+    // 舰船是否属于某个推荐目标；标签位置目标与后端 tag_position_matches 同口径。
+    function shipMatchesTarget(ship, target) {
+      if (!target) return true;
+      const parts = filterOptions.recommendTagTargets[target];
+      if (!parts) return shipHasBonusShipType(ship, target);
+      const [tag, position] = parts;
+      if (!(ship.tags || []).includes(tag)) return false;
+      const shipType = ship.ship_type || '';
+      if (position === '前排') {
+        return filterOptions.frontRowShipTypes.includes(shipType);
+      }
+      if (position === '潜艇') {
+        return filterOptions.submarineShipTypes.includes(shipType);
+      }
+      return !filterOptions.frontRowShipTypes.includes(shipType)
+        && !filterOptions.submarineShipTypes.includes(shipType);
     }
 
     // 舰娘与兵装共用一个选择弹窗，统一按 kind 分发加载与点选。
@@ -1883,6 +1917,9 @@
       filterOptions.bonusAttributes = options.bonus_attributes;
       filterOptions.recommendShipTypes = options.recommend_ship_types || [];
       filterOptions.customShipTags = options.custom_ship_tags || [];
+      filterOptions.recommendTagTargets = options.recommend_tag_targets || {};
+      filterOptions.frontRowShipTypes = options.front_row_ship_types || [];
+      filterOptions.submarineShipTypes = options.submarine_ship_types || [];
       armamentOptions.groups = options.armament_groups || [];
       if (options.version) {
         document.getElementById('versionTag').textContent = 'v' + options.version;
