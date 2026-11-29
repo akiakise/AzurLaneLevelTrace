@@ -365,13 +365,21 @@ def _auto_target_ships(
     mode: str,
     limit: int,
     exclude_ids: set[int],
+    claimed_ids: set[int] | None = None,
 ) -> list[dict[str, Any]]:
+    """自动补齐候选。
+
+    `claimed_ids` 是**排序更靠前的推荐目标**已经推荐过的舰船：同一艘船
+    只归最靠前的那个目标（如「奇尔沙治」同时是战巡/战列/航战，配置了
+    三者时只出现在最靠前的「战列」行），后续行不再重复推荐。
+    """
     if limit <= 0:
         return []
+    skip_ids = exclude_ids | (claimed_ids or set())
     candidates = [
         ship
         for ship in list_ships(_candidate_filters(mode, ship_type))
-        if ship["id"] not in exclude_ids and _match_ship_type(ship, ship_type)
+        if ship["id"] not in skip_ids and _match_ship_type(ship, ship_type)
     ]
     return _sort_candidates(candidates, ship_type)[:limit]
 
@@ -392,7 +400,14 @@ def next_ships_by_type(
     manual_targets: dict[str, dict[str, list[int]]] | None = None,
     target_limits: dict[str, dict[str, int]] | None = None,
 ) -> list[dict[str, Any]]:
-    """按推荐目标（加成舰种 / 拆分后的标签目标）逐行给出挂机 / 练级推荐。"""
+    """按推荐目标（加成舰种 / 拆分后的标签目标）逐行给出挂机 / 练级推荐。
+
+    同一艘船在推荐结果里只出现一次：行按 `recommend_target_sort_key()` 顺序
+    处理，被排在前面的目标推荐过的舰船，后续目标不再展示它。例如「奇尔沙治」
+    同时是 战巡/战列/航战，配置了这三个目标时它只出现在最靠前的「战列」行。
+    手动录入也受同一约束：被更靠前目标占用的舰船不再在后一行展示，改计入
+    “录入不可用、已按自动推荐补齐”的提示。
+    """
     if mode not in {"both", "idle", "train"}:
         raise ValueError("mode 必须是 both、idle 或 train")
     types = _normalize_ship_types(ship_types)
@@ -400,6 +415,9 @@ def next_ships_by_type(
     target_limits = target_limits or {}
     counts = _pending_counts()
     tag_counts = _pending_tag_counts()
+    # 挂机与练级是互斥的候选集（一个要求未挂机、一个要求已挂机），
+    # 因此去重状态按模式分别维护。
+    claimed_ids: dict[str, set[int]] = {"idle": set(), "train": set()}
     rows: list[dict[str, Any]] = []
     for ship_type in sorted(types, key=recommend_target_sort_key):
         is_tag = is_ship_tag(ship_type)
@@ -422,7 +440,11 @@ def next_ships_by_type(
         ):
             manual_ids = list(type_targets.get(field, []))
             limit = type_limits.get(field, 1)
-            manual_ships = _manual_target_ships(ship_type, field, manual_ids)
+            manual_ships = [
+                ship
+                for ship in _manual_target_ships(ship_type, field, manual_ids)
+                if ship["id"] not in claimed_ids[mode_name]
+            ]
             found_manual_ids = {ship["id"] for ship in manual_ships}
             stale_count = len(manual_ids) - len(manual_ships)
             items: list[dict[str, Any]] = []
@@ -435,12 +457,14 @@ def next_ships_by_type(
                             mode_name,
                             max(0, limit - len(items)),
                             found_manual_ids,
+                            claimed_ids[mode_name],
                         ),
                         set(),
                     )
                 )
             else:
                 items.extend(_target_items(manual_ships, found_manual_ids))
+            claimed_ids[mode_name].update(item["ship"]["id"] for item in items)
             row[f"{mode_name}_items"] = items
             row[f"{mode_name}_limit"] = limit
             row[f"{mode_name}_manual_count"] = len(manual_ships)

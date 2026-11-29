@@ -2556,6 +2556,163 @@ class AppTests(unittest.TestCase):
             )
             self.assertEqual(len(rows[0]["idle_items"]), rows[0]["idle_count"])
 
+    def test_recommend_ships_only_in_frontmost_target(self):
+        """同一艘船只归排序最靠前的推荐目标，后续目标不再重复推荐。
+
+        「奇尔沙治」的 bonus_ship_type 是「战巡/战列/航战」，三个目标都配置时
+        只出现在最靠前的「战列」行；战巡、航战行因为没有其他候选而被过滤掉。
+        """
+        with isolated_app_data():
+            with get_connection() as connection:
+                insert_ship(
+                    connection,
+                    "奇尔沙治",
+                    "2024-01-01",
+                    {
+                        "ship_type": "航战",
+                        "rarity": "海上传奇",
+                        "tech_points": [
+                            {
+                                "stage": "解锁图鉴",
+                                "attribute": "战巡/战列/航战 耐久",
+                                "points": 0,
+                            },
+                            {
+                                "stage": "达到120级",
+                                "attribute": "战巡/战列/航战 炮击",
+                                "points": 0,
+                            },
+                        ],
+                    },
+                )
+                insert_ship(
+                    connection,
+                    "胡德",
+                    "2024-01-02",
+                    {
+                        "ship_type": "战巡",
+                        "rarity": "超稀有",
+                        "tech_points": [
+                            {
+                                "stage": "解锁图鉴",
+                                "attribute": "战巡 装填",
+                                "points": 0,
+                            }
+                        ],
+                    },
+                )
+            keys = ["航战", "战巡", "战列"]
+            rows = next_ships_by_type("both", keys)
+            # 战列 > 战巡 > 航战：奇尔沙治只在战列行，胡德落在战巡行。
+            self.assertEqual(
+                [row["ship_type"] for row in rows], ["战列", "战巡"]
+            )
+            self.assertEqual(
+                [item["ship"]["name"] for item in rows[0]["idle_items"]],
+                ["奇尔沙治"],
+            )
+            self.assertEqual(
+                [item["ship"]["name"] for item in rows[1]["idle_items"]],
+                ["胡德"],
+            )
+            # 三个目标按上限多选时，同一艘船也只出现一次。
+            limits = {
+                ship_type: {"is_idling": 10, "is_trained": 10}
+                for ship_type in keys
+            }
+            names = [
+                item["ship"]["name"]
+                for row in next_ships_by_type("both", keys, None, limits)
+                for item in row["idle_items"]
+            ]
+            self.assertEqual(sorted(names), ["奇尔沙治", "胡德"])
+            # 手动录入同样受顺序约束：奇尔沙治已被更靠前的战列行占用，
+            # 战巡行不再展示它（计入「录入不可用」提示），由胡德补齐。
+            rows = next_ships_by_type(
+                "both",
+                keys,
+                {"战巡": {"is_idling": [1], "is_trained": []}},
+                limits,
+            )
+            by_type = {row["ship_type"]: row for row in rows}
+            self.assertEqual(
+                [item["ship"]["name"] for item in by_type["战巡"]["idle_items"]],
+                ["胡德"],
+            )
+            self.assertTrue(by_type["战巡"]["idle_manual_stale"])
+            self.assertEqual(by_type["战巡"]["idle_manual_count"], 0)
+            self.assertEqual(
+                [item["ship"]["name"] for item in by_type["战列"]["idle_items"]],
+                ["奇尔沙治"],
+            )
+            # 手动录入落在最靠前的目标行时照常展示且带「手动录入」标记。
+            rows = next_ships_by_type(
+                "both",
+                keys,
+                {"战列": {"is_idling": [1], "is_trained": []}},
+                limits,
+            )
+            by_type = {row["ship_type"]: row for row in rows}
+            self.assertEqual(
+                [item["ship"]["name"] for item in by_type["战列"]["idle_items"]],
+                ["奇尔沙治"],
+            )
+            self.assertTrue(by_type["战列"]["idle_items"][0]["manual"])
+            self.assertFalse(by_type["战列"]["idle_manual_stale"])
+
+    def test_recommend_dedupes_across_ship_types_in_same_mode(self):
+        """挂机与练级各自去重：一艘船可能同时是挂机目标与练级目标。"""
+        with isolated_app_data():
+            with get_connection() as connection:
+                ship = insert_ship(
+                    connection,
+                    "奇尔沙治",
+                    "2024-01-01",
+                    {
+                        "ship_type": "航战",
+                        "rarity": "海上传奇",
+                        "tech_points": [
+                            {
+                                "stage": "解锁图鉴",
+                                "attribute": "战巡/战列/航战 耐久",
+                                "points": 0,
+                            }
+                        ],
+                    },
+                )
+                insert_ship(
+                    connection,
+                    "胡德",
+                    "2024-01-02",
+                    {
+                        "ship_type": "战巡",
+                        "rarity": "超稀有",
+                        "tech_points": [
+                            {
+                                "stage": "解锁图鉴",
+                                "attribute": "战巡 装填",
+                                "points": 0,
+                            }
+                        ],
+                    },
+                )
+            # 奇尔沙治已挂机（待练级）后，战列行只剩练级目标，战巡行仍是胡德。
+            update_ship_status(ship["id"], "is_idling", True)
+            rows = next_ships_by_type(
+                "both", ["战列", "战巡", "航战"]
+            )
+            by_type = {row["ship_type"]: row for row in rows}
+            self.assertEqual(
+                [item["ship"]["name"] for item in by_type["战列"]["train_items"]],
+                ["奇尔沙治"],
+            )
+            self.assertEqual(by_type["战列"]["idle_items"], [])
+            self.assertEqual(
+                [item["ship"]["name"] for item in by_type["战巡"]["idle_items"]],
+                ["胡德"],
+            )
+            self.assertNotIn("航战", by_type)
+
     def test_tag_recommendation_options_include_tags_last(self):
         """推荐目标 = 15 个加成舰种 + 5 个标签位置目标，标签目标排在全部舰种之后。"""
         with isolated_app_data():
