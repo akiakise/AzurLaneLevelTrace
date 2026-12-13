@@ -179,14 +179,15 @@ def count_pending_armament_statuses(filters: dict[str, Any]) -> dict[str, int]:
 def list_armaments(filters: dict[str, Any]) -> list[dict[str, Any]]:
     conditions, parameters = _build_armament_conditions(filters)
     where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
-    # 常规兵装按实装日期正序，联动兵装没有日期，按 Wiki 列表顺序排在最后。
+    # 列表默认倒序：常规兵装按实装日期从新到旧，联动兵装没有日期，
+    # 按 Wiki 列表顺序排在最后。
     with get_connection() as connection:
         rows = connection.execute(
             f"""
             {ARMAMENT_SELECT}
             {where_clause}
             ORDER BY a.is_collab,
-                     CASE WHEN a.is_collab = 0 THEN a.release_date END,
+                     CASE WHEN a.is_collab = 0 THEN a.release_date END DESC,
                      a.collab_order,
                      s.name COLLATE NOCASE
             """,

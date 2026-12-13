@@ -401,8 +401,9 @@ def list_ships(filters: dict[str, Any]) -> list[dict[str, Any]]:
         rows = connection.execute(
             f"""
             SELECT s.* FROM ships s {where_clause}
+            -- 列表默认倒序：实装日期最新的在前，无日期的排在最后；同日按名称。
             ORDER BY CASE WHEN s.release_date = '' THEN 1 ELSE 0 END,
-                     s.release_date, s.name COLLATE NOCASE
+                     s.release_date DESC, s.name COLLATE NOCASE
             """,
             parameters,
         ).fetchall()

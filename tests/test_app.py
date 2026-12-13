@@ -654,7 +654,8 @@ class AppTests(unittest.TestCase):
                 )
 
             ships = list_ships({"is_trained": "否"})
-            self.assertEqual([ship["name"] for ship in ships], ["古鹰", "武藏"])
+            # 列表默认按实装日期倒序：武藏（2023）在古鹰（2017）之前。
+            self.assertEqual([ship["name"] for ship in ships], ["武藏", "古鹰"])
             ships = list_ships({"bonus_attribute": "机动"})
             self.assertEqual([ship["name"] for ship in ships], ["古鹰"])
 
@@ -886,7 +887,7 @@ class AppTests(unittest.TestCase):
             ships = list_ships(
                 {"bonus_ship_type": "战列", "bonus_attribute": "耐久"}
             )
-            self.assertEqual([ship["name"] for ship in ships], ["武藏", "易北"])
+            self.assertEqual([ship["name"] for ship in ships], ["易北", "武藏"])
             ships = list_ships(
                 {"bonus_ship_type": "战列", "bonus_attribute": "炮击"}
             )
@@ -894,7 +895,7 @@ class AppTests(unittest.TestCase):
             ships = list_ships(
                 {"ship_types": ["战列"], "bonus_attribute": "耐久"}
             )
-            self.assertEqual([ship["name"] for ship in ships], ["武藏", "重樱专属"])
+            self.assertEqual([ship["name"] for ship in ships], ["重樱专属", "武藏"])
             ships = list_ships({"bonus_ship_type": "重巡", "bonus_attribute": "耐久"})
             self.assertEqual([ship["name"] for ship in ships], ["重樱专属"])
 
@@ -1062,7 +1063,7 @@ class AppTests(unittest.TestCase):
             self.assertEqual(options["重巡"]["train_count"], 1)
             ships = list_ships({"ship_types": ["战列", "重巡"]})
             self.assertEqual(
-                [ship["name"] for ship in ships], ["古鹰", "武藏"]
+                [ship["name"] for ship in ships], ["武藏", "古鹰"]
             )
             # next_ship 按固定展示顺序取第一个有候选的舰种，战列在重巡之前。
             self.assertEqual(
@@ -4023,6 +4024,49 @@ class ArmamentTests(unittest.TestCase):
             # 普通/精锐/超稀有 之间不再有稀有度高低之分。
             self.assertLess(order.index("普通兵装早"), order.index("精锐兵装晚"))
             self.assertLess(order.index("超稀有兵装中"), order.index("精锐兵装晚"))
+
+    def test_lists_default_to_release_date_descending(self):
+        """练级列表与兵装列表的筛选表格默认按实装日期倒序。"""
+        with isolated_app_data():
+            with get_connection() as connection:
+                for name, date in (
+                    ("早期舰", "2017-05-25"),
+                    ("中期舰", "2021-03-01"),
+                    ("晚期舰", "2024-05-23"),
+                ):
+                    ship = insert_ship(
+                        connection,
+                        name,
+                        date,
+                        {"ship_type": "驱逐", "rarity": "精锐", "tech_points": []},
+                    )
+                    upsert_armament(
+                        connection,
+                        ship["id"],
+                        {"release_date": date, "is_collab": False},
+                    )
+                collab = insert_ship(
+                    connection,
+                    "联动舰",
+                    "",
+                    {"ship_type": "驱逐", "rarity": "精锐", "tech_points": []},
+                )
+                upsert_armament(
+                    connection,
+                    collab["id"],
+                    {"release_date": "", "is_collab": True, "collab_order": 1},
+                )
+
+            # 舰船：日期从新到旧，没有日期的排最后。
+            self.assertEqual(
+                [ship["name"] for ship in list_ships({})],
+                ["晚期舰", "中期舰", "早期舰", "联动舰"],
+            )
+            # 兵装：常规在前且日期从新到旧，联动没有日期排最后。
+            self.assertEqual(
+                [item["name"] for item in list_armaments({})],
+                ["晚期舰", "中期舰", "早期舰", "联动舰"],
+            )
 
     def test_armament_sort_key_falls_back_to_wiki_order_for_collab(self):
         """联动兵装没有实装日期，按 Wiki 列表顺序。"""
